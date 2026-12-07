@@ -10,6 +10,7 @@
 #include <hiredis/hiredis.h>
 #include "httplib.h"
 #include "json.hpp"
+#include "singleflight.hpp"
 
 using json = nlohmann::json;
 using Clock = std::chrono::steady_clock;
@@ -102,13 +103,15 @@ int main() {
     std::atomic<uint64_t> cache_hits{0};
     std::atomic<uint64_t> cache_misses{0};
     std::atomic<uint64_t> rate_limited{0};
+    std::atomic<uint64_t> singleflight_merged{0}, upstream_requests{0};
+    SingleflightGroup sf_group;
 
     httplib::Server svr;
     svr.new_task_queue = [] { return new httplib::ThreadPool(8); };
 
     svr.Get("/health", [](const httplib::Request&, httplib::Response& res) {
         RedisClient r;
-        json resp = {{"status", "ok"}, {"version", "v0.3"}, {"redis_connected", r.is_connected()}};
+        json resp = {{"status", "ok"}, {"version", "v0.4"}, {"redis_connected", r.is_connected()}};
         res.set_content(resp.dump(), "application/json");
     });
 
@@ -120,6 +123,8 @@ int main() {
             {"total_requests", tot}, {"cache_hits", hits},
             {"cache_misses", cache_misses.load()},
             {"rate_limited_429", rate_limited.load()},
+            {"singleflight_merged", singleflight_merged.load()},
+            {"upstream_requests", upstream_requests.load()},
             {"cache_hit_rate_pct", hit_rate}
         };
         res.set_content(stats.dump(2), "application/json");
@@ -159,63 +164,38 @@ int main() {
         }
 
         cache_misses++;
-        if (!inference_limiter.try_acquire(1.0)) {
-            rate_limited++;
-            res.status = 429;
-            res.set_header("Retry-After", "2");
-            res.set_header("X-Cache-Status", "BYPASS-RATELIMIT");
-            res.set_content(R"({"error":{"message":"Rate limit exceeded","type":"rate_limit_error"}})", "application/json");
-            std::cout << "[429 RateLimit] 触发令牌桶保护，拒绝超额推理请求！" << std::endl;
-            return;
-        }
-
-        res.set_header("X-Cache-Status", "MISS");
-        if (is_stream) {
-            res.set_chunked_content_provider("text/event-stream",
-                [req_body = req.body, cache_key](size_t, httplib::DataSink& sink) {
-                    httplib::Client cli("127.0.0.1", 8081);
-                    cli.set_connection_timeout(5, 0);
-                    cli.set_read_timeout(60, 0);
-                    std::string recorded;
-                    recorded.reserve(4096);
-
-                    httplib::Request upstream_req;
-                    upstream_req.method = "POST";
-                    upstream_req.path = "/v1/chat/completions";
-                    upstream_req.headers = {{"Content-Type", "application/json"}};
-                    upstream_req.body = req_body;
-                    upstream_req.content_receiver = [&](const char* data, size_t len, uint64_t, uint64_t) {
-                        recorded.append(data, len);
-                        sink.write(data, len);
-                        return true;
-                    };
-
-                    auto result = cli.send(upstream_req);
-                    if (result && result->status == 200 && recorded.find("[DONE]") != std::string::npos) {
-                        RedisClient redis;
-                        redis.setex(cache_key, CACHE_TTL_SEC, recorded);
-                    }
-                    sink.done();
-                    return false;
-                });
-        } else {
+        auto sf_res = sf_group.do_call(cache_key, [&]() -> std::pair<int, std::string> {
+            if (!inference_limiter.try_acquire(1.0)) {
+                rate_limited++;
+                return {429, R"({"error":"Rate limit exceeded"})"};
+            }
+            upstream_requests++;
             httplib::Client cli("127.0.0.1", 8081);
             cli.set_connection_timeout(5, 0);
             cli.set_read_timeout(60, 0);
             auto result = cli.Post("/v1/chat/completions", req.body, "application/json");
             if (result && result->status == 200) {
-                RedisClient redis;
-                redis.setex(cache_key, CACHE_TTL_SEC, result->body);
-                res.status = 200;
-                res.set_content(result->body, "application/json");
-            } else {
-                res.status = 502;
-                res.set_content("{\"error\":\"Upstream unavailable\"}", "application/json");
+                if (!skip_cache && result->body.size() <= 262144) {
+                    RedisClient redis;
+                    redis.setex(cache_key, CACHE_TTL_SEC, result->body);
+                }
+                return {200, result->body};
             }
+            return {502, R"({"error":"Upstream unavailable"})"};
+        });
+
+        if (sf_res.merged) {
+            singleflight_merged++;
+            res.set_header("X-Cache-Status", "MERGED");
+        } else {
+            res.set_header("X-Cache-Status", sf_res.status == 429 ? "BYPASS-RATELIMIT" : "MISS");
         }
+        if (sf_res.status == 429) res.set_header("Retry-After", "2");
+        res.status = sf_res.status;
+        res.set_content(sf_res.payload, "application/json");
     });
 
-    std::cout << "CppLLM-Gateway v0.3 (Cache + RateLimiter + Metrics) :8080" << std::endl;
+    std::cout << "CppLLM-Gateway v0.4 (Cache + Singleflight + RateLimiter) :8080" << std::endl;
     svr.listen("0.0.0.0", 8080);
     return 0;
 }
