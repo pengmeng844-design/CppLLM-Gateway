@@ -1,29 +1,60 @@
-# CppLLM-Gateway (v0.4.0)
+# CppLLM-Gateway
 
-基于 C++17 构建的高性能大模型推理网关，提供响应缓存、并发防击穿与流量治理能力，并已完成与本地 `llama.cpp` 推理引擎的端到端集成。
+C++17 推理网关，提供 OpenAI 兼容的 `POST /v1/chat/completions` 接口。项目研究如何复用已生成的回复，以及如何在多个相同请求同时到达时减少重复推理。
 
-## 系统架构与技术栈
-- **核心网关 (`:8080`)**：C++17、CMake、`cpp-httplib`、`nlohmann/json`、OpenSSL (SHA-256)
-- **缓存与状态存储**：Redis 7 (Docker) —— 请求体哈希缓存与滑动/固定窗口计数
-- **推理后端 (`:8081`)**：`llama.cpp` (`llama-server`) + `Qwen2.5-1.5B-Instruct-Q4_K_M`
-- **联网工具实验层 (`:8082`)**：Python 3 轻量 Agent（实时时钟、气象接口、百科/搜索摘要注入）
+## 请求路径
 
-## 快速部署与接口示例
+1. [网关](src/main.cpp) 解析请求并生成缓存键，区分流式和非流式请求。
+2. Redis 命中时返回完整缓存响应，缓存有效期为 3600 秒。
+3. 未命中时通过 [Singleflight](include/singleflight.hpp) 合并并发同键请求。令牌桶控制上游请求速率，超限返回 HTTP 429。
+4. 网关向本机 8081 端口的 llama.cpp 服务提交对话请求。
+
+## 本地运行
+
+准备支持 C++17 的编译器、CMake 3.16+、线程库和 hiredis 开发库。在本机启动 Redis（6379）和 llama-server（8081）。网关默认监听所有接口的 8080 端口，请在隔离环境运行，限制外部访问。
+
 ```bash
-mkdir -p build && cd build && cmake .. && make -j2
-./llm_gateway
-# 健康检查与指标监控
-curl [http://127.0.0.1:8080/health](http://127.0.0.1:8080/health)
-curl [http://127.0.0.1:8080/metrics](http://127.0.0.1:8080/metrics)
-**片段 B（追加实测性能基准与项目局限说明）：**
+cmake -S . -B build
+cmake --build build -j 2
+```
+
+Redis 启用密码时，在 Bash 中输入密码并通过环境变量传给网关。不要将实际密码写入源码或提交到仓库。
+
 ```bash
-cat << 'EOF' >> README.md
+read -rsp 'Redis password: ' REDIS_PASSWORD
+echo
+export REDIS_PASSWORD
+./build/llm_gateway
+```
 
-## 性能实测归档（v0.4.0 端到端联调）
-- **测试环境与条件**：阿里云 ECS（2 vCPU / 4 GiB RAM / Ubuntu 24.04 + 4GB Swap），纯 CPU 推理（2 线程，上下文 2048），后端挂载 `Qwen2.5-1.5B-Instruct-Q4_K_M`。
-- **缓存加速效果**：首次推理（`X-Cache-Status: MISS`）耗时约 **14.3s**；相同请求命中 Redis 缓存（`X-Cache-Status: HIT`）延迟降至 **2.7ms**。
-- **并发防击穿（Singleflight）**：50 并发相同请求压测下，成功合并拦截 **49 次**重复上游推理，仅放行 1 次至 `llama-server`。
+无密码的本地 Redis 可以直接启动网关。未设置密码或密码为空时，客户端用 PING 验证连接。认证失败或 Redis 不可用时，网关跳过缓存。检查健康接口的 redis_connected 字段判断缓存连接状态。
 
-## 当前版本局限（Known Limitations）
-1. **端侧算力与模型上限**：受限于 2 核 4G 纯 CPU 算力，1.5B 量化小模型首字与完整生成速度较慢，复杂逻辑推理与事实准确性有限（当前主要作为网关压测探针，生产环境建议将上游切换为云端大模型 API）。
-2. **Agent 联网增强定位**：端口 `8082` 的 Python 联网层仅为基于规则与摘要注入的基础工具增强原型，尚不具备多步自主规划（ReAct）与复杂工具编排能力。
+## 接口验证
+
+在另一终端执行以下命令，将 model 改为上游配置的模型名。
+
+```bash
+curl -sS http://127.0.0.1:8080/health
+curl -sS http://127.0.0.1:8080/metrics
+curl -i http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen","messages":[{"role":"user","content":"用一句话解释缓存。"}],"stream":false}'
+```
+
+重复提交相同请求，观察 X-Cache-Status。测试并发合并时选择未缓存的请求，比较测试前后 upstream_requests 和 singleflight_merged 的增量。
+
+## v0.4.0 历史测试
+
+Ubuntu 24.04、2 vCPU、4 GiB 内存，llama.cpp 使用 2 个 CPU 线程运行 Qwen2.5-1.5B-Instruct-Q4_K_M。
+
+| 场景 | 观测值 |
+| --- | --- |
+| 首次未命中 | 约 14.3 秒 |
+| 同一请求命中 Redis | 约 2.7 毫秒 |
+| 50 路同键并发 | 1 次上游推理 |
+
+缓存命中跳过了模型生成。这组数据不能用于估计新问题的推理速度。
+
+## 实验范围
+
+独立的 Python 联网问答原型按规则选择时间、天气或百科查询，将结果摘要补入模型上下文。该原型未包含在本仓库的 CMake 构建中，网关本身不执行多步工具规划。
