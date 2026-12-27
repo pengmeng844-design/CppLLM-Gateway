@@ -1,4 +1,5 @@
 #include <iostream>
+#include <cstdlib>
 #include <chrono>
 #include <string>
 #include <functional>
@@ -16,7 +17,6 @@ using Clock = std::chrono::steady_clock;
 
 const std::string REDIS_HOST = "127.0.0.1";
 const int REDIS_PORT = 6379;
-const std::string REDIS_PASS = "123456";
 const int CACHE_TTL_SEC = 3600;
 
 class TokenBucketLimiter {
@@ -56,9 +56,18 @@ public:
             if (ctx_) { redisFree(ctx_); ctx_ = nullptr; }
             return;
         }
-        if (!REDIS_PASS.empty()) {
-            redisReply* reply = (redisReply*)redisCommand(ctx_, "AUTH %is", REDIS_PASS.c_str());
-            if (reply) freeReplyObject(reply);
+        const char* password = std::getenv("REDIS_PASSWORD");
+        const bool authenticate = password && *password;
+        // A successful TCP connection alone does not imply access to Redis.
+        auto* reply = static_cast<redisReply*>(authenticate
+            ? redisCommand(ctx_, "AUTH %s", password)
+            : redisCommand(ctx_, "PING"));
+        const bool ready = reply && reply->type == REDIS_REPLY_STATUS && reply->str &&
+            std::string(reply->str, reply->len) == (authenticate ? "OK" : "PONG");
+        if (reply) freeReplyObject(reply);
+        if (!ready) {
+            redisFree(ctx_);
+            ctx_ = nullptr;
         }
     }
     ~RedisClient() { if (ctx_) redisFree(ctx_); }
